@@ -1,0 +1,29 @@
+{
+  "name": "day-trader-skill",
+  "description": "11 Claude skills for day trading: scan US, all Indian (NSE/BSE), Crypto charts & option chains, track news/disclosures, time entries/exits, and replay 10,000 sessions before risking a dollar or rupee.",
+  "version": "2.0.0",
+  "author": {
+    "name": "r11011",
+    "url": "https://github.com/r11011"
+  },
+  "homepage": "https://github.com/r11011/day-trader-skill-ind-crypto-us",
+  "repository": "https://github.com/r11011/day-trader-skill-ind-crypto-us",
+  "license": "MIT",
+  "keywords": [
+    "claude-code",
+    "claude-skills",
+    "day-trading",
+    "indian-stock-market",
+    "nse",
+    "bse",
+    "nifty50",
+    "sensex",
+    "crypto",
+    "groww",
+    "delta-exchange",
+    "backtesting",
+    "opening-range-breakout",
+    "paper-trading"
+  ],
+  "skills": "./"
+}

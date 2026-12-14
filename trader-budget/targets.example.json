@@ -1,0 +1,11 @@
+{
+  "source": "US example weights (Berkshire top 5 equal-to-weight sample)",
+  "as_of": "2026-06-30",
+  "weights": [
+    {"ticker": "AAPL", "name": "Apple Inc.", "weight": 22.04},
+    {"ticker": "AXP", "name": "American Express Co.", "weight": 17.14},
+    {"ticker": "GOOGL", "name": "Alphabet Inc.", "weight": 12.62},
+    {"ticker": "KO", "name": "Coca-Cola Co.", "weight": 10.86},
+    {"ticker": "BAC", "name": "Bank of America Corp.", "weight": 9.20}
+  ]
+}

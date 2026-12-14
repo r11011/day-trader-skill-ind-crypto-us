@@ -1,0 +1,18 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "day-trader-skill",
+  "description": "The Day Trader skill pack for Claude: US + Indian (NSE/BSE all stocks & options) + Crypto addons",
+  "owner": {
+    "name": "r11011",
+    "url": "https://github.com/r11011"
+  },
+  "plugins": [
+    {
+      "name": "day-trader-skill",
+      "description": "Eleven Claude skills for US, India (all NSE/BSE equities + option chain via Groww), and Crypto (BTC/ETH/SOL/BNB/XAUT + options via Delta Exchange) day trading: scanner, option chain analyzer, news monitor, entry timer, exit planner, 10,000-replay time machine, risk manager, budget manager, paper order executor, price alerts, analyst, and disclosure tracker.",
+      "source": "./",
+      "category": "productivity",
+      "homepage": "https://github.com/r11011/day-trader-skill-ind-crypto-us"
+    }
+  ]
+}

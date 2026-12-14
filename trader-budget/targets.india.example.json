@@ -1,0 +1,13 @@
+{
+  "source": "NSE Nifty 50 large-cap sample weights",
+  "as_of": "2026-10-19",
+  "market": "india",
+  "currency": "INR",
+  "weights": [
+    {"ticker": "RELIANCE.NS", "name": "Reliance Industries Ltd", "weight": 26.00},
+    {"ticker": "TCS.NS", "name": "Tata Consultancy Services Ltd", "weight": 20.00},
+    {"ticker": "HDFCBANK.NS", "name": "HDFC Bank Ltd", "weight": 22.00},
+    {"ticker": "INFY.NS", "name": "Infosys Ltd", "weight": 17.00},
+    {"ticker": "ICICIBANK.NS", "name": "ICICI Bank Ltd", "weight": 15.00}
+  ]
+}
