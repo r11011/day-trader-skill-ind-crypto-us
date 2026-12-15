@@ -25,12 +25,17 @@ import re
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 UA = "Mozilla/5.0 (compatible; day-trader-skill/2.0; +https://github.com/r11011/day-trader-skill-ind-crypto-us)"
 PAUSE = 0.5    # seconds between requests: be polite to free endpoints
 BACKOFF = 2.0  # seconds to wait before the one retry after a 429
 YAHOO_HOSTS = ("query2.finance.yahoo.com", "query1.finance.yahoo.com")
+BINANCE_TICKER_URL = "https://data-api.binance.vision/api/v3/ticker/24hr?symbol=%s"
+DELTA_HOSTS = ("https://api.india.delta.exchange", "https://api.delta.exchange")
+DELTA_TICKER_PATH = "/v2/tickers/%s"
+COINBASE_TICKER_URL = "https://api.exchange.coinbase.com/products/%s/ticker"
 HHMM = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
 
 NSE_HOLIDAYS = {
@@ -358,6 +363,74 @@ def parse_yahoo(text, sym):
             "currency": m.get("currency"), "source": "yahoo"}
 
 
+def _crypto_pair_candidates(sym):
+    s = str(sym or "").strip().upper()
+    base = s.split("-")[0]
+    quote = s.split("-")[1] if "-" in s else "USD"
+    return s, base, quote
+
+
+def parse_binance(text, sym):
+    try:
+        d = json.loads(text)
+        price = d.get("lastPrice")
+        if price is None:
+            raise ValueError("missing lastPrice")
+    except (ValueError, TypeError):
+        raise AlertError("Binance returned something unexpected for %s" % sym)
+    t_ms = d.get("closeTime")
+    when = (datetime.datetime.fromtimestamp(int(t_ms) / 1000.0, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            if t_ms else "")
+    def _fl(k):
+        v = d.get(k)
+        try:
+            return float(v) if v not in (None, "") else None
+        except (TypeError, ValueError):
+            return None
+    return {"symbol": sym.upper(), "price": float(price), "open": _fl("openPrice"),
+            "high": _fl("highPrice"), "low": _fl("lowPrice"), "prev_close": _fl("prevClosePrice"),
+            "time": when, "currency": "USD", "source": "binance"}
+
+
+def parse_delta(text, sym):
+    try:
+        doc = json.loads(text)
+        d = doc.get("result") if isinstance(doc, dict) else doc
+        if not isinstance(d, dict):
+            raise ValueError("missing result")
+        price = d.get("close") or d.get("mark_price") or d.get("spot_price")
+        if price is None:
+            raise ValueError("missing close")
+    except (ValueError, TypeError):
+        raise AlertError("Delta Exchange returned something unexpected for %s" % sym)
+    t_raw = str(d.get("time") or "")
+    when = t_raw[:19] + "Z" if len(t_raw) >= 19 and "T" in t_raw else ""
+    def _fl(k):
+        v = d.get(k)
+        try:
+            return float(v) if v not in (None, "") else None
+        except (TypeError, ValueError):
+            return None
+    return {"symbol": sym.upper(), "price": float(price), "open": _fl("open"),
+            "high": _fl("high"), "low": _fl("low"), "prev_close": _fl("open"),
+            "time": when, "currency": "USD", "source": "delta"}
+
+
+def parse_coinbase(text, sym):
+    try:
+        d = json.loads(text)
+        price = d.get("price")
+        if price is None:
+            raise ValueError("missing price")
+    except (ValueError, TypeError):
+        raise AlertError("Coinbase returned something unexpected for %s" % sym)
+    t_raw = str(d.get("time") or "")
+    when = t_raw[:19] + "Z" if len(t_raw) >= 19 and "T" in t_raw else ""
+    return {"symbol": sym.upper(), "price": float(price), "open": None,
+            "high": None, "low": None, "prev_close": None,
+            "time": when, "currency": "USD", "source": "coinbase"}
+
+
 _urlopen = urllib.request.urlopen   # tests swap these two
 _sleep = time.sleep
 
@@ -410,9 +483,62 @@ def fetch_yahoo(sym, timeout=20):
     raise AlertError("%s answered HTTP %d" % (last[0].split("?")[0], last[1]))
 
 
+def fetch_binance_quote(sym, timeout=12):
+    _, base, quote = _crypto_pair_candidates(sym)
+    q = "USDT" if quote in ("USD", "USDT") else quote
+    url = BINANCE_TICKER_URL % urllib.parse.quote(base + q)
+    return parse_binance(fetch(url, timeout=timeout), sym)
+
+
+def fetch_delta_quote(sym, timeout=12):
+    _, base, quote = _crypto_pair_candidates(sym)
+    q = "USD" if quote in ("USD", "USDT") else quote
+    last = None
+    for host in DELTA_HOSTS:
+        try:
+            url = host + (DELTA_TICKER_PATH % urllib.parse.quote(base + q))
+            return parse_delta(fetch(url, timeout=timeout), sym)
+        except AlertError as e:
+            last = e
+    raise last or AlertError("Delta Exchange unavailable for %s" % sym)
+
+
+def fetch_coinbase_quote(sym, timeout=12):
+    _, base, quote = _crypto_pair_candidates(sym)
+    pair = "%s-%s" % (base, "USD" if quote in ("USD", "USDT") else quote)
+    url = COINBASE_TICKER_URL % urllib.parse.quote(pair)
+    return parse_coinbase(fetch(url, timeout=timeout), sym)
+
+
+def fetch_auto_quote(sym):
+    mkt = infer_market(sym)
+    if mkt == "crypto":
+        errs = []
+        for fn in (fetch_binance_quote, fetch_delta_quote, fetch_coinbase_quote):
+            try:
+                return fn(sym)
+            except AlertError as e:
+                errs.append(str(e))
+        try:
+            return parse_yahoo(fetch_yahoo(sym), sym)
+        except AlertError as e:
+            errs.append(str(e))
+        raise AlertError("%s: %s" % (sym, "; ".join(errs)))
+    try:
+        return parse_yahoo(fetch_yahoo(sym), sym)
+    except AlertError as ye:
+        if mkt == "us":
+            try:
+                return parse_stooq(fetch(stooq_url(sym)), sym)
+            except AlertError:
+                pass
+        raise ye
+
+
 def _offline_text(folder, source, sym):
-    ext = "csv" if source == "stooq" else "json"
-    base = os.path.join(folder, "%s-%s.%s" % (source, sym, ext))
+    src = "yahoo" if source == "auto" else source
+    ext = "csv" if src == "stooq" else "json"
+    base = os.path.join(folder, "%s-%s.%s" % (src, sym, ext))
     if os.path.exists(base):
         with open(base, encoding="utf-8") as fh:
             return fh.read()
@@ -430,11 +556,31 @@ def get_quotes(symbols, source="yahoo", offline=None, pause=PAUSE):
         try:
             if offline:
                 text = _offline_text(offline, source, sym)
+                if source == "stooq":
+                    quotes[sym] = parse_stooq(text, sym)
+                elif source == "binance":
+                    quotes[sym] = parse_binance(text, sym)
+                elif source == "delta":
+                    quotes[sym] = parse_delta(text, sym)
+                elif source == "coinbase":
+                    quotes[sym] = parse_coinbase(text, sym)
+                else:
+                    quotes[sym] = parse_yahoo(text, sym)
             else:
                 if i and pause:
                     _sleep(pause)
-                text = fetch(stooq_url(sym)) if source == "stooq" else fetch_yahoo(sym)
-            quotes[sym] = parse_stooq(text, sym) if source == "stooq" else parse_yahoo(text, sym)
+                if source == "auto":
+                    quotes[sym] = fetch_auto_quote(sym)
+                elif source == "binance":
+                    quotes[sym] = fetch_binance_quote(sym)
+                elif source == "delta":
+                    quotes[sym] = fetch_delta_quote(sym)
+                elif source == "coinbase":
+                    quotes[sym] = fetch_coinbase_quote(sym)
+                elif source == "stooq":
+                    quotes[sym] = parse_stooq(fetch(stooq_url(sym)), sym)
+                else:
+                    quotes[sym] = parse_yahoo(fetch_yahoo(sym), sym)
         except AlertError as e:
             errors.append(str(e))
     return quotes, errors
@@ -850,7 +996,8 @@ def main(argv=None):
 
     def net(p):
         p.add_argument("--market", default="auto", choices=["auto", "india", "nse", "bse", "crypto", "us"])
-        p.add_argument("--source", default="yahoo", choices=["yahoo", "stooq"])
+        p.add_argument("--source", default="auto",
+                       choices=["auto", "yahoo", "stooq", "binance", "delta", "coinbase"])
         p.add_argument("--offline", metavar="DIR", help="read <source>-<TICKER>.json|csv files, no network")
         p.add_argument("--now", help="pretend it is this time (no offset = market time)")
         p.add_argument("--json", action="store_true")

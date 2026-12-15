@@ -49,6 +49,7 @@ import re
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 
@@ -400,10 +401,45 @@ def parse_chart(data, ticker):
             "time": _dt.datetime.fromtimestamp(when, _dt.timezone.utc) if when else None}
 
 
+def _crypto_move_live(fetcher, ticker):
+    s = str(ticker or "").upper()
+    base = s.split("-")[0]
+    quote = s.split("-")[1] if "-" in s else "USD"
+    q_usdt = "USDT" if quote in ("USD", "USDT") else quote
+    q_usd = "USD" if quote in ("USD", "USDT") else quote
+    try:
+        raw = fetcher.get("https://data-api.binance.vision/api/v3/ticker/24hr?symbol=%s" % urllib.parse.quote(base + q_usdt), "binance-%s.json" % ticker)
+        d = json.loads(raw.decode("utf-8"))
+        price = float(d["lastPrice"])
+        prev = float(d["prevClosePrice"])
+        when = d.get("closeTime")
+        return {"ticker": ticker, "price": round(price, 4 if price < 1 else 2), "prev_close": round(prev, 4 if prev < 1 else 2),
+                "pct": round((price / prev - 1) * 100, 2) if prev else 0.0,
+                "time": _dt.datetime.fromtimestamp(int(when) / 1000.0, _dt.timezone.utc) if when else None}
+    except (NewsError, ValueError, KeyError, TypeError):
+        pass
+    for host in ("https://api.india.delta.exchange", "https://api.delta.exchange"):
+        try:
+            raw = fetcher.get("%s/v2/tickers/%s" % (host, urllib.parse.quote(base + q_usd)), "delta-%s.json" % ticker)
+            d = json.loads(raw.decode("utf-8")).get("result") or {}
+            price = float(d.get("close") or d.get("mark_price") or d.get("spot_price"))
+            prev = float(d.get("open") or price)
+            return {"ticker": ticker, "price": round(price, 4 if price < 1 else 2), "prev_close": round(prev, 4 if prev < 1 else 2),
+                    "pct": round((price / prev - 1) * 100, 2) if prev else 0.0, "time": None}
+        except (NewsError, ValueError, KeyError, TypeError):
+            pass
+    return None
+
+
 def collect_moves(fetcher, watch, errors=None):
     errors = [] if errors is None else errors
     out = []
     for t in sorted(watch):
+        if not fetcher.offline and infer_market(t) == "crypto":
+            mv = _crypto_move_live(fetcher, t)
+            if mv is not None:
+                out.append(mv)
+                continue
         name = "chart-%s.json" % t
         try:
             try:

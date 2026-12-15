@@ -469,6 +469,22 @@ class Cli(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("no rules", err)
 
+    def test_crypto_live_parsers(self):
+        b = alerts.parse_binance(json.dumps({
+            "symbol": "BTCUSDT", "lastPrice": "96250.5", "openPrice": "95000.0",
+            "highPrice": "97000.0", "lowPrice": "94500.0", "prevClosePrice": "95000.0",
+            "closeTime": 1797268200000,
+        }), "BTC-USD")
+        self.assertEqual((b["source"], b["price"], b["prev_close"], b["currency"]), ("binance", 96250.5, 95000.0, "USD"))
+        d = alerts.parse_delta(json.dumps({
+            "success": True,
+            "result": {"symbol": "BTCUSD", "close": 96100.0, "open": 95000.0, "high": 97000.0,
+                       "low": 94500.0, "time": "2026-12-13T17:08:38.161Z"},
+        }), "BTC-USD")
+        self.assertEqual((d["source"], d["price"], d["time"]), ("delta", 96100.0, "2026-12-13T17:08:38Z"))
+        c = alerts.parse_coinbase(json.dumps({"price": "96150.25", "time": "2026-12-14T17:14:23.24Z"}), "BTC-USD")
+        self.assertEqual((c["source"], c["price"]), ("coinbase", 96150.25))
+
 
 if __name__ == "__main__":
     unittest.main()

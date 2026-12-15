@@ -48,6 +48,7 @@ import re
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 UA = "Mozilla/5.0 (compatible; day-trader-skill/2.0; +https://github.com/r11011/day-trader-skill-ind-crypto-us)"
@@ -1053,10 +1054,67 @@ def progress(a, msg):
         print(msg, file=sys.stderr)
 
 
+def _fetch_crypto_series(sym, rng, interval):
+    """Live Binance Vision klines -> Delta Exchange candles -> None (falls back to Yahoo)."""
+    s = str(sym or "").upper()
+    base = s.split("-")[0]
+    quote = s.split("-")[1] if "-" in s else "USD"
+    b_pair = urllib.parse.quote(base + ("USDT" if quote in ("USD", "USDT") else quote))
+    d_pair = urllib.parse.quote(base + ("USD" if quote in ("USD", "USDT") else quote))
+    b_int = "1d" if interval == "1d" else "5m"
+    limit = 90 if interval == "1d" else (300 if rng == "1d" else 600)
+    ts, o, h, lo, c, v = [], [], [], [], [], []
+    try:
+        raw = http_get("https://data-api.binance.vision/api/v3/klines?symbol=%s&interval=%s&limit=%d" % (
+            b_pair, b_int, limit), timeout=12)
+        rows = json.loads(raw)
+        if isinstance(rows, list) and rows:
+            for row in rows:
+                ts.append(int(row[0]) // 1000)
+                o.append(float(row[1]))
+                h.append(float(row[2]))
+                lo.append(float(row[3]))
+                c.append(float(row[4]))
+                v.append(float(row[5]))
+    except (urllib.error.HTTPError, urllib.error.URLError, OSError, ValueError, TypeError, IndexError):
+        ts, o, h, lo, c, v = [], [], [], [], [], []
+    if not c:
+        now_s = int(time.time())
+        span = (90 * 86400) if interval == "1d" else (2 * 86400)
+        for host in ("https://api.india.delta.exchange", "https://api.delta.exchange"):
+            try:
+                raw = http_get("%s/v2/history/candles?symbol=%s&resolution=%s&start=%d&end=%d" % (
+                    host, d_pair, b_int, now_s - span, now_s), timeout=12)
+                doc = json.loads(raw)
+                rows = sorted((doc.get("result") or []), key=lambda x: int(x.get("time") or 0))
+                if rows:
+                    for row in rows:
+                        ts.append(int(row["time"]))
+                        o.append(float(row["open"]))
+                        h.append(float(row["high"]))
+                        lo.append(float(row["low"]))
+                        c.append(float(row["close"]))
+                        v.append(float(row.get("volume") or 0))
+                    break
+            except (urllib.error.HTTPError, urllib.error.URLError, OSError, ValueError, TypeError, KeyError):
+                ts, o, h, lo, c, v = [], [], [], [], [], []
+    if not c:
+        return None
+    return {"t": ts, "c": c, "o": o, "h": h, "l": lo, "v": v, "meta": {"symbol": to_yahoo(sym)}}
+
+
 def fetch_spark(symbols, rng, interval, pause, a=None):
     """Batches of 20. -> ({SYM: series}, {SYM: error})."""
     data, failed = {}, {}
-    batches = [symbols[i:i + SPARK_MAX] for i in range(0, len(symbols), SPARK_MAX)]
+    rem = []
+    for s in symbols:
+        if infer_market(s) == "crypto":
+            series = _fetch_crypto_series(s, rng, interval)
+            if series is not None:
+                data[s] = series
+                continue
+        rem.append(s)
+    batches = [rem[i:i + SPARK_MAX] for i in range(0, len(rem), SPARK_MAX)]
     for k, batch in enumerate(batches):
         if k and pause:
             SLEEP(pause)
@@ -1418,6 +1476,8 @@ def cmd_orb(a):
         done = []
 
         def confirm(sym):
+            if sym in data and data[sym].get("h") and infer_market(sym) == "crypto":
+                return data[sym]
             if a.pause:
                 SLEEP(a.pause)
             done.append(sym)

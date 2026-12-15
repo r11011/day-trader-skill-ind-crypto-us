@@ -34,6 +34,7 @@ import re
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 UA = "Mozilla/5.0 (compatible; day-trader-skill/2.0; +https://github.com/r11011/day-trader-skill-ind-crypto-us)"
@@ -514,8 +515,68 @@ def offline_file(path, sym):
     return path
 
 
+def _crypto_bars_yahoo_json(sym, interval):
+    """Try live Binance Vision klines then Delta Exchange candles; return Yahoo-shaped JSON or None."""
+    s = str(sym or "").upper()
+    base = s.split("-")[0]
+    quote = s.split("-")[1] if "-" in s else "USD"
+    b_pair = urllib.parse.quote(base + ("USDT" if quote in ("USD", "USDT") else quote))
+    d_pair = urllib.parse.quote(base + ("USD" if quote in ("USD", "USDT") else quote))
+    ts, opens, highs, lows, closes, vols = [], [], [], [], [], []
+    # 1. Binance Vision public klines
+    try:
+        raw = _open_url("https://data-api.binance.vision/api/v3/klines?symbol=%s&interval=%s&limit=1000" % (b_pair, interval), timeout=12)
+        rows = json.loads(raw)
+        if isinstance(rows, list) and rows:
+            for row in rows:
+                ts.append(int(row[0]) // 1000)
+                opens.append(float(row[1]))
+                highs.append(float(row[2]))
+                lows.append(float(row[3]))
+                closes.append(float(row[4]))
+                vols.append(float(row[5]))
+    except (urllib.error.HTTPError, urllib.error.URLError, OSError, ValueError, TypeError, IndexError):
+        ts, opens, highs, lows, closes, vols = [], [], [], [], [], []
+    # 2. Delta Exchange fallback
+    if not closes:
+        now_s = int(time.time())
+        start_s = now_s - (3 * 86400 if interval == "5m" else 86400)
+        for host in ("https://api.india.delta.exchange", "https://api.delta.exchange"):
+            try:
+                raw = _open_url("%s/v2/history/candles?symbol=%s&resolution=%s&start=%d&end=%d" % (
+                    host, d_pair, interval, start_s, now_s), timeout=12)
+                doc = json.loads(raw)
+                res = sorted((doc.get("result") or []), key=lambda x: int(x.get("time") or 0))
+                if res:
+                    for c in res:
+                        ts.append(int(c["time"]))
+                        opens.append(float(c["open"]))
+                        highs.append(float(c["high"]))
+                        lows.append(float(c["low"]))
+                        closes.append(float(c["close"]))
+                        vols.append(float(c.get("volume") or 0))
+                    break
+            except (urllib.error.HTTPError, urllib.error.URLError, OSError, ValueError, TypeError, KeyError):
+                ts, opens, highs, lows, closes, vols = [], [], [], [], [], []
+    if not closes:
+        return None
+    return json.dumps({
+        "chart": {"result": [{
+            "meta": {
+                "symbol": yahoo_symbol(sym),
+                "dataGranularity": interval,
+                "currency": currency_of(sym, "crypto"),
+                "regularMarketPrice": closes[-1],
+                "regularMarketTime": ts[-1],
+            },
+            "timestamp": ts,
+            "indicators": {"quote": [{"open": opens, "high": highs, "low": lows, "close": closes, "volume": vols}]},
+        }]}
+    })
+
+
 def get_chart(sym, interval, day=None, offline=None, today=None, market="auto"):
-    """Bars for one ticker, from Yahoo (range=1d for today) or a saved file."""
+    """Bars for one ticker, from live exchange / Yahoo (range=1d for today) or a saved file."""
     sym = normalize_symbol(sym, market)
     mkt = infer_market(sym, market)
     if offline:
@@ -526,7 +587,12 @@ def get_chart(sym, interval, day=None, offline=None, today=None, market="auto"):
             raise EntryError("could not read %s: %s" % (f, e))
     else:
         today = today or to_market_time(utc_now(), mkt).date()
-        text = yahoo_get(chart_path(sym, chart_range(day or today, today, interval), interval))
+        target_day = day or today
+        text = None
+        if mkt == "crypto" and interval in ("1m", "5m") and (today - target_day).days <= 2:
+            text = _crypto_bars_yahoo_json(sym, interval)
+        if text is None:
+            text = yahoo_get(chart_path(sym, chart_range(target_day, today, interval), interval))
     ch = parse_chart(text, sym)
     if ch["symbol"] != yahoo_symbol(sym):
         raise EntryError("the chart file holds %s, not %s" % (ch["symbol"], sym))

@@ -40,6 +40,7 @@ import re
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from decimal import Decimal, InvalidOperation, ROUND_FLOOR, ROUND_HALF_UP
 
@@ -556,6 +557,57 @@ def read_text(path):
         return fh.read()
 
 
+def _crypto_bars_yahoo_json(sym, interval):
+    s = str(sym or "").upper()
+    base = s.split("-")[0]
+    quote = s.split("-")[1] if "-" in s else "USD"
+    b_pair = urllib.parse.quote(base + ("USDT" if quote in ("USD", "USDT") else quote))
+    d_pair = urllib.parse.quote(base + ("USD" if quote in ("USD", "USDT") else quote))
+    ts, opens, highs, lows, closes, vols = [], [], [], [], [], []
+    try:
+        raw = _open_url("https://data-api.binance.vision/api/v3/klines?symbol=%s&interval=%s&limit=1000" % (b_pair, interval), timeout=12)
+        rows = json.loads(raw)
+        if isinstance(rows, list) and rows:
+            for row in rows:
+                ts.append(int(row[0]) // 1000)
+                opens.append(float(row[1]))
+                highs.append(float(row[2]))
+                lows.append(float(row[3]))
+                closes.append(float(row[4]))
+                vols.append(float(row[5]))
+    except (urllib.error.HTTPError, urllib.error.URLError, OSError, ValueError, TypeError, IndexError):
+        ts, opens, highs, lows, closes, vols = [], [], [], [], [], []
+    if not closes:
+        now_s = int(time.time())
+        start_s = now_s - (3 * 86400 if interval == "5m" else 86400)
+        for host in ("https://api.india.delta.exchange", "https://api.delta.exchange"):
+            try:
+                raw = _open_url("%s/v2/history/candles?symbol=%s&resolution=%s&start=%d&end=%d" % (
+                    host, d_pair, interval, start_s, now_s), timeout=12)
+                doc = json.loads(raw)
+                res = sorted((doc.get("result") or []), key=lambda x: int(x.get("time") or 0))
+                if res:
+                    for c in res:
+                        ts.append(int(c["time"]))
+                        opens.append(float(c["open"]))
+                        highs.append(float(c["high"]))
+                        lows.append(float(c["low"]))
+                        closes.append(float(c["close"]))
+                        vols.append(float(c.get("volume") or 0))
+                    break
+            except (urllib.error.HTTPError, urllib.error.URLError, OSError, ValueError, TypeError, KeyError):
+                ts, opens, highs, lows, closes, vols = [], [], [], [], [], []
+    if not closes:
+        return None
+    return json.dumps({
+        "chart": {"result": [{
+            "meta": {"symbol": yahoo_symbol(sym), "dataGranularity": interval},
+            "timestamp": ts,
+            "indicators": {"quote": [{"open": opens, "high": highs, "low": lows, "close": closes, "volume": vols}]},
+        }]}
+    })
+
+
 def load_chart(sym, interval, day, offline=None, market="india"):
     ysym = yahoo_symbol(sym)
     if offline:
@@ -579,7 +631,11 @@ def load_chart(sym, interval, day, offline=None, market="india"):
         rng = "1d" if back <= 0 else "5d" if back <= 6 else "1mo" if back <= 28 else "60d"
         if interval == "1m" and back > 6:
             raise PlanError("Yahoo keeps 1-minute bars for about a week")
-        text = yahoo_get("/v8/finance/chart/%s?range=%s&interval=%s" % (ysym, rng, interval))
+        text = None
+        if infer_market(sym, market) == "crypto" and interval in ("1m", "5m") and back <= 2:
+            text = _crypto_bars_yahoo_json(sym, interval)
+        if text is None:
+            text = yahoo_get("/v8/finance/chart/%s?range=%s&interval=%s" % (ysym, rng, interval))
     try:
         data = json.loads(text)
         res = data["chart"]["result"]

@@ -637,6 +637,20 @@ class IndiaAndCrypto(unittest.TestCase):
         self.assertEqual((r["market"], r["currency"], r["timezone"], r["status"]), ("crypto", "USD", "UTC", "triggered"))
         self.assertEqual((r["trigger"]["bar_start"], r["trigger"]["price"]), ("00:15", 183.5))
 
+    def test_crypto_live_klines_conversion(self):
+        old_open = entry._open_url
+        def fake_open(url, timeout=20):
+            if "binance.vision" in url:
+                return json.dumps([[1797267600000, "57.10", "57.50", "57.00", "57.40", "1000.0", 1797267899999]])
+            raise AssertionError("unexpected url: " + url)
+        entry._open_url = fake_open
+        try:
+            raw = entry._crypto_bars_yahoo_json("SOL-USD", "5m")
+        finally:
+            entry._open_url = old_open
+        ch = entry.parse_chart(raw, "SOL-USD")
+        self.assertEqual((ch["symbol"], len(ch["bars"]), ch["bars"][0]["c"]), ("SOL-USD", 1, 57.40))
+
 
 if __name__ == "__main__":
     unittest.main()

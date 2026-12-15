@@ -131,6 +131,34 @@ class OptionChains(unittest.TestCase):
                              ("SPY", "us", "USD", "2026-10-23", 580.0))
             self.assertEqual((res["ce_oi"], res["pe_oi"], res["pcr_oi"]), (5000, 7500, 1.5))
 
+    def test_yahoo_us_option_chain_fallback(self):
+        exp_ts = 1797292800
+        y_doc = {
+            "optionChain": {
+                "result": [{
+                    "underlyingSymbol": "SPY",
+                    "expirationDates": [exp_ts],
+                    "quote": {"regularMarketPrice": 581.2},
+                    "options": [{
+                        "expirationDate": exp_ts,
+                        "calls": [{"strike": 580.0, "lastPrice": 4.3, "bid": 4.2, "ask": 4.4,
+                                   "volume": 1200, "openInterest": 4000, "impliedVolatility": 0.165}],
+                        "puts": [{"strike": 580.0, "lastPrice": 3.0, "bid": 2.9, "ask": 3.1,
+                                  "volume": 1500, "openInterest": 6000, "impliedVolatility": 0.175}],
+                    }],
+                }]
+            }
+        }
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "spy_y.json")
+            with open(p, "w", encoding="utf-8") as fh:
+                json.dump(y_doc, fh)
+            code, out, err = run_opt(["SPY", "--offline", p, "--json"])
+            self.assertEqual(code, 0, err)
+            res = json.loads(out)
+            self.assertEqual((res["source"], res["market"], res["atm"]), ("Yahoo Options", "us", 580.0))
+            self.assertEqual((res["ce_oi"], res["pe_oi"], res["pcr_oi"]), (4000, 6000, 1.5))
+
 
 if __name__ == "__main__":
     unittest.main()

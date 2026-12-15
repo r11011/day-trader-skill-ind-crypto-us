@@ -32,6 +32,9 @@ DELTA_TICKERS_PATH = "/v2/tickers?contract_types=call_options,put_options&underl
 
 CBOE_URL = "https://cdn.cboe.com/api/global/delayed_quotes/options/%s.json"
 CBOE_INDEX_SYMS = {"SPX", "SPXW", "VIX", "NDX", "RUT", "DJX", "OEX", "XSP"}
+YAHOO_OPT_URL = "https://query2.finance.yahoo.com/v7/finance/options/%s?crumb=%s"
+YAHOO_COOKIE_URL = "https://fc.yahoo.com"
+YAHOO_CRUMB_URL = "https://query1.finance.yahoo.com/v1/test/getcrumb"
 
 NSE_INDICES = {"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50"}
 CRYPTO_ASSETS = {"BTC", "ETH", "SOL", "BNB", "XRP", "DOGE", "ADA", "AVAX", "LINK", "SUI", "MATIC"}
@@ -198,7 +201,42 @@ def fetch_delta_json(asset):
     raise OptionError("Delta Exchange option chain unavailable for %s (%s)" % (asset, last_err))
 
 
-def fetch_cboe_json(symbol):
+def fetch_yahoo_options_json(symbol, expiry=None):
+    cj = http.cookiejar.CookieJar()
+    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+    hdrs = {"User-Agent": BROWSER_UA, "Accept": "application/json,*/*"}
+    try:
+        with opener.open(urllib.request.Request(YAHOO_COOKIE_URL, headers=hdrs), timeout=10) as r0:
+            r0.read()
+    except (urllib.error.HTTPError, urllib.error.URLError, OSError):
+        pass
+    try:
+        with opener.open(urllib.request.Request(YAHOO_CRUMB_URL, headers=hdrs), timeout=10) as rc:
+            crumb = rc.read().decode("utf-8", "replace").strip()
+        if not crumb:
+            raise OptionError("Yahoo returned empty crumb")
+        url = YAHOO_OPT_URL % (urllib.parse.quote(symbol), urllib.parse.quote(crumb))
+        with opener.open(urllib.request.Request(url, headers=hdrs), timeout=15) as ro:
+            doc = json.loads(ro.read().decode("utf-8", "replace"))
+        if expiry:
+            res = ((doc.get("optionChain") or {}).get("result") or [{}])[0] or {}
+            exps = res.get("expirationDates") or []
+            want_iso = _norm_expiry(expiry)
+            match_ts = None
+            for ts in exps:
+                iso = datetime.datetime.fromtimestamp(int(ts), datetime.timezone.utc).strftime("%Y-%m-%d")
+                if iso == want_iso or str(ts) == str(expiry):
+                    match_ts = int(ts)
+                    break
+            if match_ts is not None:
+                with opener.open(urllib.request.Request(url + ("&date=%d" % match_ts), headers=hdrs), timeout=15) as r2:
+                    doc = json.loads(r2.read().decode("utf-8", "replace"))
+        return doc
+    except (urllib.error.HTTPError, urllib.error.URLError, OSError, ValueError) as e:
+        raise OptionError("Yahoo options unavailable for %s (%s)" % (symbol, e))
+
+
+def fetch_cboe_json(symbol, expiry=None):
     cands = [("_" + symbol) if symbol in CBOE_INDEX_SYMS else symbol,
              symbol if symbol in CBOE_INDEX_SYMS else ("_" + symbol)]
     last_err = None
@@ -207,7 +245,10 @@ def fetch_cboe_json(symbol):
             return _http_json(CBOE_URL % urllib.parse.quote(c))
         except (urllib.error.HTTPError, urllib.error.URLError, OSError, ValueError) as e:
             last_err = e
-    raise OptionError("CBOE option chain unavailable for %s (%s)" % (symbol, last_err))
+    try:
+        return fetch_yahoo_options_json(symbol, expiry=expiry)
+    except OptionError as ye:
+        raise OptionError("US option chain unavailable for %s (CBOE: %s; Yahoo: %s)" % (symbol, last_err, ye))
 
 
 # ---------------------------------------------------------------- parsers
@@ -380,6 +421,69 @@ def parse_cboe_option_chain(doc, symbol, expiry=None):
     }
 
 
+def parse_yahoo_option_chain(doc, symbol, expiry=None):
+    res_list = ((doc.get("optionChain") or {}).get("result") or [])
+    if not res_list:
+        err = ((doc.get("optionChain") or {}).get("error") or {})
+        raise OptionError("Yahoo options empty for %s: %s" % (symbol, err.get("description") or "no result"))
+    res = res_list[0] or {}
+    quote = res.get("quote") or {}
+    spot = _f(quote.get("regularMarketPrice") or quote.get("postMarketPrice") or quote.get("preMarketPrice"))
+    exp_ts_list = [int(t) for t in (res.get("expirationDates") or []) if t is not None]
+    expiries = [datetime.datetime.fromtimestamp(t, datetime.timezone.utc).strftime("%Y-%m-%d") for t in exp_ts_list]
+    opt_blocks = res.get("options") or []
+    block_exps = [
+        datetime.datetime.fromtimestamp(int(b.get("expirationDate")), datetime.timezone.utc).strftime("%Y-%m-%d")
+        for b in opt_blocks if b.get("expirationDate") is not None
+    ]
+    if not expiries:
+        expiries = block_exps
+    chosen = _pick_expiry(expiries, expiry)
+    chosen_block = None
+    for b in opt_blocks:
+        ts = b.get("expirationDate")
+        if ts is None:
+            continue
+        b_iso = datetime.datetime.fromtimestamp(int(ts), datetime.timezone.utc).strftime("%Y-%m-%d")
+        if not chosen or b_iso == _norm_expiry(chosen):
+            chosen_block = b
+            break
+    if chosen_block is None and opt_blocks:
+        chosen_block = opt_blocks[0]
+        ts = chosen_block.get("expirationDate")
+        if ts is not None:
+            chosen = datetime.datetime.fromtimestamp(int(ts), datetime.timezone.utc).strftime("%Y-%m-%d")
+    by_strike = {}
+    for side_key, leg_key in (("calls", "ce"), ("puts", "pe")):
+        for it in (chosen_block or {}).get(side_key) or []:
+            k = _f(it.get("strike"))
+            if k is None:
+                continue
+            iv_raw = _f(it.get("impliedVolatility"))
+            iv_pct = (iv_raw * 100.0) if (iv_raw is not None and iv_raw <= 3.0) else iv_raw
+            entry = by_strike.setdefault(k, {"strike": k, "ce": None, "pe": None})
+            entry[leg_key] = {
+                "oi": _i(it.get("openInterest")),
+                "chg_oi": None,
+                "volume": _i(it.get("volume")),
+                "iv": iv_pct,
+                "ltp": _f(it.get("lastPrice")),
+                "bid": _f(it.get("bid")),
+                "ask": _f(it.get("ask")),
+            }
+    return {
+        "symbol": symbol,
+        "market": "us",
+        "currency": "USD",
+        "source": "Yahoo Options",
+        "spot": spot,
+        "expiry": chosen,
+        "expiry_iso": _norm_expiry(chosen),
+        "expiries": expiries,
+        "rows": [by_strike[k] for k in sorted(by_strike)],
+    }
+
+
 # ---------------------------------------------------------------- analytics
 
 def analyze_chain(chain, num_strikes=10):
@@ -509,9 +613,11 @@ def main(argv=None):
         elif mkt == "crypto":
             raw = fetch_delta_json(sym)
         else:
-            raw = fetch_cboe_json(sym)
+            raw = fetch_cboe_json(sym, expiry=a.expiry)
 
-        if isinstance(raw, dict) and ("records" in raw or "filtered" in raw):
+        if isinstance(raw, dict) and "optionChain" in raw:
+            chain = parse_yahoo_option_chain(raw, sym, a.expiry)
+        elif isinstance(raw, dict) and ("records" in raw or "filtered" in raw):
             chain = parse_nse_option_chain(raw, sym, a.expiry)
         elif isinstance(raw, dict) and "data" in raw and isinstance(raw["data"], dict) and "options" in raw["data"]:
             chain = parse_cboe_option_chain(raw, sym, a.expiry)
